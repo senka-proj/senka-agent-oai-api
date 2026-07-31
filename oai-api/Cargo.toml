@@ -1,0 +1,11 @@
+[package]
+name = "oai-api"
+version = "0.1.0"
+edition = "2024"
+authors = ["n1ghts4kura <n1ghts4kura@qq.com>"]
+
+[dependencies]
+reqwest = { version = "0.13", features = ["json"] }
+serde_json = "1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
