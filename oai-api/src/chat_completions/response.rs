@@ -1,27 +1,27 @@
 //! chat_completions/response.rs
-//! 
 
-use serde::{Serialize, Deserialize};
-use super::request::{Message};
+use serde::{Serialize, Deserialize, Deserializer};
+use super::request::Message;
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// basic response from the server
-struct BaseResponse {
+pub struct BaseResponse {
 
     /// the creating time of the response
     /// in unix timestamp
-    created: String,
+    pub created: u64,
+
+    /// the model used for this response
+    pub model: String,
 
     /// choices
-    /// actually i don't know the root reason why it is designed as as vec.
-    // choices: Vec<>,
-    choices: Vec<ResponseChoice>,
+    pub choices: Vec<ResponseChoice>,
 
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// raw response from the server
 struct RawResponse {
 
@@ -33,83 +33,92 @@ struct RawResponse {
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, PartialEq, Debug)]
 /// a clearer response
 pub struct Response {
 
     #[serde(flatten)]
-    base: BaseResponse,
+    pub base: BaseResponse,
 
-    usage: ResponseUsage,
+    pub usage: ResponseUsage,
 
 }
 
+/// custom deserialization: deserialize via `RawResponse` then convert via `From`.
+impl<'de> Deserialize<'de> for Response {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let raw = RawResponse::deserialize(deserializer)?;
+        Ok(raw.into())
+    }
+}
 
-#[derive(Serialize, Deserialize)]
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct ResponseChoice {
 
-    /// actually i don't know what is it
-    index: u32,
+    /// index of this choice
+    pub index: u32,
 
-    /// message
-    message: Message,
+    /// the message
+    pub message: Message,
 
 }
 
 
-#[derive(Serialize, Deserialize)]
-/// basic structure of response
-struct BaseResponseUsage {
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+/// basic structure of response usage
+pub struct BaseResponseUsage {
 
     /// amount of input tokens
-    prompt_tokens: u32,
+    pub prompt_tokens: u32,
 
     /// amount of output tokens
-    completions_tokens: u32,
+    pub completion_tokens: u32,
 
     /// total amount of tokens
-    total_tokens: u32,
+    pub total_tokens: u32,
 
-    /// i don't know what is it
-    prompt_cache_hit_tokens: u32,
+    /// cached input tokens (cache hit)
+    pub prompt_cache_hit_tokens: u32,
 
-    /// amount of uncached(missed) tokens
-    prompt_cache_miss_tokens: u32,
+    /// amount of uncached (missed) tokens
+    pub prompt_cache_miss_tokens: u32,
 
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// raw structure of response usage back from server
 struct RawResponseUsage {
 
     #[serde(flatten)]
     base: BaseResponseUsage,
 
-    response_prompt_tokens_details: ResponsePromptTokensDetails,
+    prompt_tokens_details: ResponsePromptTokensDetails,
 
     completion_tokens_details: ResponseCompletionTokensDetails,
 
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// a clearer structure of response usage
 pub struct ResponseUsage {
 
     #[serde(flatten)]
-    base: BaseResponseUsage,
+    pub base: BaseResponseUsage,
 
     /// amount of cached tokens
-    cached_tokens: u32,
+    pub cached_tokens: u32,
 
-    /// amount of CoT tokens
-    reasoning_tokens: u32
+    /// amount of CoT (reasoning) tokens
+    pub reasoning_tokens: u32,
 
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// origin structure of cached_tokens field
 struct ResponsePromptTokensDetails {
 
@@ -118,11 +127,11 @@ struct ResponsePromptTokensDetails {
 }
 
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 /// origin structure of reasoning_tokens field
 struct ResponseCompletionTokensDetails {
 
-    reasoning_tokens: u32
+    reasoning_tokens: u32,
 
 }
 
@@ -131,7 +140,7 @@ impl From<RawResponseUsage> for ResponseUsage {
     fn from(value: RawResponseUsage) -> Self {
         Self {
             base: value.base,
-            cached_tokens: value.response_prompt_tokens_details.cached_tokens,
+            cached_tokens: value.prompt_tokens_details.cached_tokens,
             reasoning_tokens: value.completion_tokens_details.reasoning_tokens,
         }
     }

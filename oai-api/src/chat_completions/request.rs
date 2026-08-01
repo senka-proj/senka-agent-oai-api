@@ -5,7 +5,8 @@ use serde::{Serialize, Deserialize};
 
 /// request to the server
 #[derive(Serialize, Deserialize)]
-pub struct Response {
+#[derive(PartialEq, Debug)]
+pub struct Request {
 
     /// model name
     pub model: String,
@@ -23,6 +24,7 @@ pub struct Response {
 
 /// a single message
 #[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Debug)]
 pub struct Message {
 
     /// role
@@ -39,31 +41,42 @@ pub struct Message {
 
 /// the sender role of certain message
 #[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Debug)]
 pub enum MessageRole {
 
+    #[serde(alias = "system")]
     System,
-
+    
+    #[serde(alias = "user")]
     User,
 
+    #[serde(alias = "assistant")]
     Assistant,
 
+    #[serde(alias = "tool")]
     Tool,
 
 }
 
 /// the reasoning setting of the *next response*
 #[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Debug)]
 pub enum ReasoningSetting {
 
     /// disable thinking
+    #[serde(alias = "disabled")] 
     Disabled,
 
+    #[serde(alias = "low")]
     Low,
 
+    #[serde(alias = "high")]
     High,
 
+    #[serde(alias = "xhigh")]
     XHigh,
-
+    
+    #[serde(alias = "max")]
     Max
     
 }
