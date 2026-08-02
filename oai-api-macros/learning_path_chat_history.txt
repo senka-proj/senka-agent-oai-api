@@ -1,0 +1,1176 @@
+# 概述
+
+本文档记录了与 Claude Code 的完整对话，主题是：如何在 Rust 中实现类似 Python
+openai-agent-sdk `@function_tool` 的 tool calling 框架。核心挑战在于 Rust 的
+静态类型系统 vs LLM tool call 的 JSON-in/JSON-out 边界。
+
+对话从"如何存储不同类型的 fn pointer"出发，逐步演进到四种方案比对（统一签名+
+Value、Trait+derive macro、inventory 自动注册、Enum dispatch），最终选定方案二：
+用 `#[as_tool]` proc macro 自动从函数签名提取名称/描述/参数类型/文档注释，生成
+Tool trait 实现（definition + call adapter），通过临时 struct 桥接 JSON 与 Rust
+类型。文档包含完整的 proc macro 代码骨架（syn + quote）、辅助函数（类型映射、
+doc/arg 属性提取）、展开后代码示例、以及项目结构改造方案。
+
+---
+
+ ▐▛███▜▌   Claude Code v2.1.220
+▝▜█████▛▘  deepseek-v4-pro · API Usage Billing
+  ▘▘ ▝▝    ~/senka_org_github/senka-agent-oai-api/oai-api
+
+
+❯ 我正在编写一个类似于 `pypi - openai/openai-agent-sdk` 的 rust                 
+  dep，目前正在实现 tool calling                                                
+    内容，但遇到了一些阻碍。                                                    
+    你知道的，我们在传输数据到 llm server 上的时候需要定义 tool                 
+  结构体，里面包含:                                                             
+    - `name` - tool名字                                                         
+    - `description` - tool的描述                                                
+    - `parameters: Vec[(param_name: String, param_description: String)]` -      
+  tool参数的描述                                                                
+    这些是要传输的内容，但是在本地我们接收到 tool_call_id 之后需要使用 HashMap  
+  或其他工具调用制定的tool fn。                                                 
+    这个时候就会很自然的想到：建立一个 HashMap<tool_call_id: String,            
+  fn_pointer: ?????>                                                            
+    但是这里的类型应该怎么定义呢？对于每一个fn他们的类型都不一样                
+    用 trait ？好像也不太现实。                                                 
+                                                                                
+  不要改我的代码。你是顾问。                                                    
+
+  Thought for 11s (ctrl+o to expand)
+
+● 这个问题在 Rust 工具调用框架中是个经典难题，核心在于：LLM 的 tool calling 
+  天然是 JSON-in/JSON-out，而 Rust 是静态类型。
+
+  下面我分析几种主流方案，从最简单到最"Rusty"：
+
+  ---
+  方案一：统一签名 + serde_json::Value（最实用，推荐起步）
+
+  核心思路：承认 tool calling 的边界就是 JSON，所有 tool fn 统一签名：
+
+  use std::collections::HashMap;
+  use serde_json::Value;
+
+  type ToolFn = Box<dyn Fn(Value) -> Result<Value, ToolError> + Send + Sync>;
+
+  struct ToolRegistry {
+      tools: HashMap<String, ToolFn>,
+      definitions: Vec<ToolDefinition>,  // name, description, parameters schema
+  }
+
+  用户注册时手动包一层闭包做序列化/反序列化：
+
+  fn get_weather(args: GetWeatherArgs) -> Result<WeatherResult, ToolError> {
+      // real logic
+  }
+
+  // 注册时包一层 adapter
+  registry.register(
+      "get_weather",
+      |args: Value| {
+          let args: GetWeatherArgs = serde_json::from_value(args)?;
+          let result = get_weather(args)?;
+          Ok(serde_json::to_value(result)?)
+      },
+      ToolDefinition { name: "get_weather", description: "...", parameters:
+  vec![...] },
+  );
+
+  优点：零运行时开销，不依赖宏，逻辑完全透明。
+  缺点：用户要手写 adapter 闭包，样板代码多。
+
+  ---
+  方案二：Trait + derive macro（像 async-openai 那样）
+
+  定义一个 Tool trait：
+
+  pub trait Tool: Send + Sync {
+      fn name(&self) -> &str;
+      fn description(&self) -> &str;
+      fn parameters_schema(&self) -> serde_json::Value;  // JSON Schema
+      fn call(&self, args: serde_json::Value) -> Result<serde_json::Value,
+  ToolError>;
+  }
+
+  然后用 proc macro 自动为任意函数生成这个 trait 的实现：
+
+  // 用户代码
+  #[tool(
+      name = "get_weather",
+      description = "Get weather for a location"
+  )]
+  async fn get_weather(
+      #[param(description = "City name")] location: String,
+      #[param(description = "Unit, 'celsius' or 'fahrenheit'")] unit:
+  Option<String>,
+  ) -> Result<WeatherResult, ToolError> {
+      // ...
+  }
+
+  macro 展开后自动生成一个 GetWeatherTool struct，impl Tool，内部用
+  serde_json::from_value 把 Value 反序列化为一个临时 struct（由 macro
+  根据参数名和类型生成）。
+
+  // registry 类型变得干净
+  registry: HashMap<String, Box<dyn Tool>>
+
+  这就是 Python @function_tool 的 Rust 等价物。
+
+  优点：用户体验极佳，类型安全。
+  缺点：你需要写 proc macro（有一定复杂度），不过可以直接参考 async-openai 的
+  derive(Tool) 实现。
+
+  ---
+  方案三：inventory + trait（零注册，自动发现）
+
+  用 inventory crate 实现自动注册，类似 clap 的 #[derive(Subcommand)]：
+
+  // 定义一个 trait + inventory
+  pub trait Tool: Send + Sync { /* same as above */ }
+
+  inventory::collect!(Box<dyn Tool>);
+
+  // 用户只需 derive/标注
+  #[derive(Tool)]
+  #[tool(name = "get_weather")]
+  struct GetWeather;
+
+  impl Tool for GetWeather {
+      fn call(&self, args: Value) -> Result<Value, ToolError> { ... }
+  }
+
+  注册完全自动化，用户不需要手动塞 HashMap。
+
+  ---
+  方案四：Enum dispatch（arities pattern）
+
+  类似 actix-web 的 handler，定义一个 enum dispatch 按参数数量分派：
+
+  enum ToolHandler {
+      Fn0(Box<dyn Fn() -> Result<Value, ToolError>>),
+      Fn1(Box<dyn Fn(Value) -> Result<Value, ToolError>>),
+      Fn2(Box<dyn Fn(Value, Value) -> Result<Value, ToolError>>),
+      // ... up to N
+  }
+
+  然后用 macro 自动给不同数量参数的函数包上对应的 variant。
+
+  ---
+  我的建议
+
+  ┌─────────────────────┬────────────────────────────────────────────┐
+  │        阶段         │                  采用方案                  │
+  ├─────────────────────┼────────────────────────────────────────────┤
+  │ MVP / 快速验证      │ 方案一（Value → Value + 闭包），今天就能跑 │
+  ├─────────────────────┼────────────────────────────────────────────┤
+  │ 用户友好 / 正式发布 │ 方案二（#[tool] proc macro）               │
+  ├─────────────────────┼────────────────────────────────────────────┤
+  │ 想省掉手动注册      │ 方案三（inventory）叠在方案二上            │
+  └─────────────────────┴────────────────────────────────────────────┘
+
+  核心认知：fn_pointer 的类型不可能在编译期统一，但 JSON 是统一的。 所以你的
+  question 的关键不是"怎么存不同类型的 fn pointer"，而是"承认 JSON
+  边界，在这之上建立抽象"——这正是 OpenAI Python SDK 做的（底层全是 **kwargs →
+  JSON），只是 Python 没有类型系统所以看起来"自然"，Rust 需要显式越过这个边界。
+
+  关于 proc macro 的具体实现，如果你想走方案二，我可以继续展开讲 syn + quote
+  怎么从函数签名里提取参数名和类型、生成 JSON Schema 和 adapter。
+
+✻ Worked for 33s
+
+❯ 有没有办法可以直接通过一道两行用户体验良好的调用（比如直接derive一个东西），  
+  然后后台的宏直接根据函数名、函数参数名以及类型、返回值等等构造出来需要的东西  
+  ？                                                                            
+
+  Thought for 10s, read 6 files, listed 3 directories (ctrl+o to expand)
+
+● 现在我对你的代码结构有了完整了解。答案是：完全可以。而且这正是 Python
+  openai-agent-sdk 的 @function_tool 装饰器在 Rust
+  中的等价实现。下面我详细展开。
+
+  ---
+  用户侧最终体验（目标）
+
+  use oai_api::tool_fn;
+
+  #[tool_fn]
+  /// Get the current weather for a location
+  fn get_weather(
+      /// City name, e.g. "Tokyo"
+      location: String,
+      /// Temperature unit, "celsius" or "fahrenheit"
+      unit: Option<String>,
+  ) -> Result<WeatherOutput, ToolError> {
+      // 真正的业务逻辑
+  }
+
+  就这么一行 #[tool_fn]，宏在后台自动生成：
+
+  1. Tool definition → { name, description, parameters: [ {name, type,
+  description} ] }
+  2. Adapter → 把 serde_json::Value 反序列化为 get_weather
+  的参数，调用后序列化返回值
+  3. 注册入口 → 一个可以被插入 HashMap<String, Box<dyn Tool>> 的 struct
+
+  ---
+  Proc Macro 是怎么做到的（逐层拆解）
+
+  第一层：提取函数元信息
+
+  #[tool_fn] 是一个 proc macro attribute，它接收被标注函数的 TokenStream，用 syn
+  解析：
+
+  #[tool_fn]
+  /// Get the current weather for a location      ← 1️⃣ doc comment → description
+  fn get_weather(                                  ← 2️⃣ ident → name
+      /// City name, e.g. "Tokyo"
+      location: String,                             ← 3️⃣ param ident + type +
+  doc
+      /// Temperature unit
+      unit: Option<String>,
+  ) -> Result<WeatherOutput, ToolError> {          ← 4️⃣ return type
+      ...
+  }
+
+  宏内部做的事：
+
+  ┌──────┬──────────────────────────────┬───────────────────────────────────┐
+  │ 步骤 │          从...提取           │               产物                │
+  ├──────┼──────────────────────────────┼───────────────────────────────────┤
+  │ 1    │ #[doc = "..."]               │ description: "Get the current     │
+  │      │ attribute（函数级）          │ weather..."                       │
+  ├──────┼──────────────────────────────┼───────────────────────────────────┤
+  │ 2    │ fn 的 ident                  │ name: "get_weather"               │
+  ├──────┼──────────────────────────────┼───────────────────────────────────┤
+  │ 3    │ 每个参数的 ident、ty、#[doc] │ Vec<ToolParameter> + JSON Schema  │
+  ├──────┼──────────────────────────────┼───────────────────────────────────┤
+  │ 4    │ 返回类型 -> Result<T, E>     │ adapter 的返回值类型              │
+  └──────┴──────────────────────────────┴───────────────────────────────────┘
+
+  第二层：生成 JSON Schema
+
+  这是关键坑点。你需要从 Rust 类型生成 JSON Schema：
+
+  // 宏看到: location: String
+  // 生成: { "type": "string" }
+
+  // 宏看到: unit: Option<String>  
+  // 生成: { "type": "string", "nullable": true }  或  用 anyOf
+
+  // 宏看到: count: i32
+  // 生成: { "type": "integer" }
+
+  这里有两种策略：
+
+  策略 A：schemars（推荐）——给每个类型实现 JsonSchema trait，用
+  #[derive(JsonSchema)]，宏内部调用 <T as JsonSchema>::schema() 生成完整 JSON
+  Schema。schemars crate 已经支持所有标准库类型。
+
+  策略 B：手写类型映射表——宏内部维护 String → "string", i32/i64/u32/... → 
+  "integer", f32/f64 → "number", bool → "boolean"
+  的映射。更简单但不够精确（处理不了 Option、嵌套 struct 等）。
+
+  对于你的情况，参数大多是简单类型（String, bool, i32 等），策略 B
+  完全够用并且零依赖。
+
+  第三层：生成 Adapter Struct
+
+  宏生成类似这样的代码（展开后）：
+
+  // 生成的 struct
+  struct GetWeatherTool;
+
+  impl ToolTrait for GetWeatherTool {
+      fn name(&self) -> &'static str {
+          "get_weather"
+      }
+
+      fn description(&self) -> &'static str {
+          "Get the current weather for a location"
+      }
+
+      fn parameters(&self) -> Vec<ToolParameter> {
+          vec![
+              ToolParameter {
+                  name: "location".into(),
+                  t: ToolParameterType::String,
+                  description: "City name, e.g. \"Tokyo\"".into(),
+              },
+              ToolParameter {
+                  name: "unit".into(),
+                  t: ToolParameterType::String,  // Option<String> → type 还是 
+  string
+                  description: "Temperature unit, \"celsius\" or 
+  \"fahrenheit\"".into(),
+              },
+          ]
+      }
+
+      fn call(&self, args: serde_json::Value) -> Result<serde_json::Value,
+  ToolError> {
+          // 反序列化
+          #[derive(serde::Deserialize)]
+          struct ____Args {
+              location: String,
+              unit: Option<String>,
+          }
+          let args: ____Args = serde_json::from_value(args)?;
+
+          // 调用原函数
+          let result = get_weather(args.location, args.unit)?;
+
+          // 序列化结果
+          serde_json::to_value(result).map_err(Into::into)
+      }
+  }
+
+  // 库存函数：用户注册时用
+  pub fn get_weather_tool() -> Box<dyn ToolTrait> {
+      Box::new(GetWeatherTool)
+  }
+
+  这里面最精巧的部分：宏内部生成一个和原函数参数 1:1 对应的临时 
+  struct（____Args），用它来桥接 JSON ↔ Rust 类型。这个 struct
+  永远不会被用户看到，只存在于展开的代码中。
+
+  ---
+  完整架构图
+
+  用户代码                     宏展开后                     运行时
+  ───────                     ────────                     ──────
+
+  #[tool_fn]       ──→    struct GetWeatherTool;     HashMap<String, Box<dyn
+  ToolTrait>>
+  fn get_weather()        impl ToolTrait {                  │
+  { ... }                     fn name()                     │
+                              fn description()          ┌───┴────┐
+                              fn parameters()           │ "get_   │
+                              fn call(Value) → Value    │ weather"│──→
+  Box<GetWeatherTool>
+                                                        └────────┘
+                                                             │
+                                LLM 返回 tool_call           │
+                                { "name": "get_weather",     ▼
+                                  "args": {"location":"Tokyo"} }
+                                                             │
+                                                        call(
+  {"location":"Tokyo"} )
+                                                             │
+                                                        ┌─ 反序列化 args
+                                                        ├─ 调用真正的
+  get_weather()
+                                                        └─ 序列化结果 → Value
+
+  ---
+  具体到你的项目，需要做的事
+
+  1. 把 tool_fn 做成独立的 proc-macro crate
+
+  oai-api/
+  ├── oai-api/            # 主 crate (lib)
+  │   └── Cargo.toml      # 依赖 oai-api-macros
+  ├── oai-api-macros/     # proc-macro crate
+  │   ├── Cargo.toml      # 依赖 syn, quote, proc-macro2
+  │   └── src/lib.rs      # 实现 #[tool_fn]
+
+  这是 Rust 的硬性要求：proc macro 必须在自己独立的 crate 里。
+
+  2. 定义 ToolTrait
+
+  在 oai-api 主 crate 中：
+
+  // src/chat_completions/tool.rs
+
+  pub trait ToolTrait: Send + Sync {
+      fn name(&self) -> &'static str;
+      fn description(&self) -> &'static str;
+      fn parameters(&self) -> Vec<ToolParameter>;
+      fn call(&self, args: serde_json::Value) -> Result<serde_json::Value,
+  ToolError>;
+  }
+
+  3. 宏内部逻辑（伪代码）
+
+  #[proc_macro_attribute]
+  pub fn tool_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
+      let func: ItemFn = syn::parse(item).unwrap();
+
+      let name = func.sig.ident.to_string();
+      let description = extract_doc_comment(&func.attrs);
+
+      let params: Vec<_> = func.sig.inputs.iter()
+          .filter_map(|arg| {
+              let (ident, ty) = extract_pat_type(arg)?;
+              let desc = extract_doc_comment_for_param(&func.attrs, &ident)?;
+              let json_type = rust_type_to_json_schema_type(&ty);
+              Some(quote! { ToolParameter { name: #ident, t: #json_type,
+  description: #desc } })
+          })
+          .collect();
+
+      // 生成 adapter struct + impl ToolTrait
+      let output = quote! {
+          #func  // 保留原函数
+
+          pub fn #concatenated_name_tool() -> Box<dyn ToolTrait> { ... }
+      };
+  }
+
+  ---
+  一些你需要注意的坑
+
+  ┌─────────────────┬───────────────────────────────────────────────────────┐
+  │       坑        │                         说明                          │
+  ├─────────────────┼───────────────────────────────────────────────────────┤
+  │ JSON Schema     │ 如果参数是自定义 struct，需要递归展开或依赖 schemars  │
+  │ 的嵌套对象      │                                                       │
+  ├─────────────────┼───────────────────────────────────────────────────────┤
+  │ Option<T>       │ 需要在 JSON Schema 里标记 required: false，不是       │
+  │ 的处理          │ nullable                                              │
+  ├─────────────────┼───────────────────────────────────────────────────────┤
+  │                 │ LLM Server 期望的是 JSON Schema 格式的                │
+  │ ToolParameter   │ parameters，而你现在存的是 Vec<ToolParameter> ——      │
+  │ 的 JSON 序列化  │ 传输到 server 时需要一个序列化层转成 { "type":        │
+  │                 │ "object", "properties": {...} }                       │
+  ├─────────────────┼───────────────────────────────────────────────────────┤
+  │ proc macro      │ proc macro 很难调试，建议先用 cargo expand            │
+  │ 的调试          │ 查看展开结果                                          │
+  └─────────────────┴───────────────────────────────────────────────────────┘
+
+  ---
+  一键总结
+
+  用户写:  #[tool_fn]
+         /// 描述
+         fn foo( /// 参数描述 x: i32 ) -> Result<T, E> { ... }
+
+  宏生成:  struct FooTool;
+         impl ToolTrait { name(), description(), parameters(), call() }
+         pub fn foo_tool() -> Box<dyn ToolTrait>
+
+  运行时:  registry.insert("foo", foo_tool());
+          // LLM 返回 tool_call → registry.call("foo", json_args) → Value
+
+  这是完全可以实现的。Python SDK 能做到的（装饰器自动提取函数元信息、生成 JSON
+  Schema、包装 adapter），Rust 的 proc macro
+  全能做到，而且因为编译期展开，性能更好。
+
+  需要我展开讲 proc macro 的具体实现（syn 怎么 walk 函数签名、quote! 怎么生成
+  adapter struct）吗？
+
+✻ Brewed for 59s
+
+❯ ```tools = {                                                                  
+      "type": "function",                                                       
+      "function": {                                                             
+          "name": <function_name>,                                              
+          "description": <description_of_function>,                             
+          "parameters": {                                                       
+              "type": "object",                                                 
+              "properties": {      # function parameters                        
+                  "location": {                                                 
+                      "type": "string",                                         
+                      "description": <description_of_parameter>                 
+                  },                                                            
+                  ...,                                                          
+                  "required": ["location"]    # the parameters that must be     
+  inputed                                                                       
+              }                                                                 
+          }                                                                     
+      }                                                                         
+  }``` 这是上传到server的伪代码类型标注。你看一遍看看还要具体化，然后再详细说一 
+  遍，我还没怎么接触过过程宏.                                                   
+                                                                                
+  我想要的最终效果:                                                             
+                                                                                
+  ```                                                                           
+  //! usage:                                                                    
+  //! ``rs                                                                      
+  //! #[as_tool]                                                                
+  //! /// tool descriptions here                                                
+  //! async fn tool_name(                                                       
+  //!     #[arg(desc = "arg1 description")]                                     
+  //!     tool_arg1: u32,                                                       
+  //!     #[arg(desc = "arg2 description")]                                     
+  //!     tool_arg2: String                                                     
+  //! ) -> String {                                                             
+  //!     /// insert your logics                                                
+  //! }                                                                         
+  //! ```                                                                       
+  //!                                                                           
+  ```                                                                           
+
+  Thought for 1m 33s (ctrl+o to expand)
+
+● 好的，你现在有了具体的 server JSON 格式和期望的用户
+  API。我来从零开始，把整个过程讲透——包括项目结构、proc macro
+  怎么写、展开后长什么样。你完全没接触过 proc macro 也没关系，我分步骤来。
+
+  ---
+  一、先看清两端的形状
+
+  Server 期望的 JSON（发送端）
+
+  {
+      "type": "function",
+      "function": {
+          "name": "get_weather",
+          "description": "Get current weather for a location",
+          "parameters": {
+              "type": "object",
+              "properties": {
+                  "location": {
+                      "type": "string",
+                      "description": "City name, e.g. Tokyo"
+                  },
+                  "unit": {
+                      "type": "string",
+                      "description": "Temperature unit, celsius or fahrenheit"
+                  }
+              },
+              "required": ["location"]
+          }
+      }
+  }
+
+  关键点：
+  - parameters 不是Vec<(name, type, desc)> 的平铺数组
+  - parameters 是 JSON Schema object：有 properties（map）、required（数组）
+  - required 里的参数 = 非 Option<T> 的参数
+
+  用户期望的写法（Rust 端）
+
+  #[as_tool]
+  /// Get current weather for a location
+  async fn get_weather(
+      #[arg(desc = "City name, e.g. Tokyo")]
+      location: String,
+      #[arg(desc = "Temperature unit, celsius or fahrenheit")]
+      unit: Option<String>,
+  ) -> String {
+      format!("Weather in {location}: sunny, {unit}")
+  }
+
+  ---
+  二、项目结构改造
+
+  proc macro 在 Rust 里必须放在独立 crate，这是个硬规矩：
+
+  oai-api/
+  ├── Cargo.toml              # workspace root
+  ├── oai-api/                # 主 crate（类型定义 + registry + client）
+  │   ├── Cargo.toml
+  │   └── src/
+  │       └── lib.rs
+  ├── oai-api-macros/         # proc-macro crate（#[as_tool] 实现在这里）
+  │   ├── Cargo.toml
+  │   └── src/
+  │       └── lib.rs
+  └── tests/
+
+  oai-api-macros/Cargo.toml
+
+  [package]
+  name = "oai-api-macros"
+  version = "0.1.0"
+  edition = "2024"
+
+  [lib]
+  proc-macro = true          # ← 关键：这个标志让 rustc 把它当 proc macro 编译
+
+  [dependencies]
+  syn = { version = "2", features = ["full", "extra-traits"] }
+  quote = "1"
+  proc-macro2 = "1"
+
+  oai-api/Cargo.toml 追加
+
+  [dependencies]
+  oai-api-macros = { path = "../oai-api-macros" }
+  # ... 其他 dep 不变
+
+  ---
+  三、主 crate 里定义什么
+
+  在 oai-api 主 crate 中定义两样东西：
+
+  3.1 Tool trait + ToolDefinition（给 server 序列化用）
+
+  // oai-api/src/tool.rs  ← 你可以放这里，也可以放 chat_completions/ 下
+
+  use std::future::Future;
+  use std::pin::Pin;
+  use serde::{Serialize, Deserialize};
+  use std::collections::HashMap;
+
+  // ─── 给 server 传输的 tool 定义 ───
+
+  #[derive(Serialize, Deserialize, Clone, Debug)]
+  pub struct ToolDefinition {
+      pub r#type: String,           // "function"
+      pub function: FunctionDefinition,
+  }
+
+  #[derive(Serialize, Deserialize, Clone, Debug)]
+  pub struct FunctionDefinition {
+      pub name: String,
+      pub description: String,
+      pub parameters: ParametersDefinition,
+  }
+
+  #[derive(Serialize, Deserialize, Clone, Debug)]
+  pub struct ParametersDefinition {
+      pub r#type: String,           // "object"
+      pub properties: HashMap<String, PropertyDefinition>,
+      pub required: Vec<String>,
+  }
+
+  #[derive(Serialize, Deserialize, Clone, Debug)]
+  pub struct PropertyDefinition {
+      pub r#type: String,           // "string" / "integer" / "number" / 
+  "boolean" / "object" / "array" / "null"
+      pub description: String,
+  }
+
+  // ─── Tool trait（每个 #[as_tool] 函数展开后都要 impl 这个） ───
+
+  pub trait Tool: Send + Sync {
+      /// 返回 tool 的完整定义（发给 server 的 JSON）
+      fn definition(&self) -> ToolDefinition;
+
+      /// 用 LLM 传来的 args JSON 调用工具，返回结果 JSON
+      fn call(
+          &self,
+          args: serde_json::Value,
+      ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> +
+  Send + '_>>;
+  }
+
+  // ─── 错误类型 ───
+
+  #[derive(Debug)]
+  pub enum ToolError {
+      ArgsParseError(String),
+      ExecutionError(String),
+      ResultSerializeError(String),
+  }
+
+  impl std::fmt::Display for ToolError {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          write!(f, "{self:?}")
+      }
+  }
+
+  impl std::error::Error for ToolError {}
+
+  // ─── Registry（存 tool 的地方） ───
+
+  use std::sync::Arc;
+
+  pub struct ToolRegistry {
+      tools: HashMap<String, Arc<dyn Tool>>,
+  }
+
+  impl ToolRegistry {
+      pub fn new() -> Self {
+          Self { tools: HashMap::new() }
+      }
+
+      pub fn register(&mut self, tool: Arc<dyn Tool>) {
+          let def = tool.definition();
+          self.tools.insert(def.function.name.clone(), tool);
+      }
+
+      pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+          self.tools.get(name)
+      }
+
+      /// 拿到所有 tool 的 definition（发给 server）
+      pub fn definitions(&self) -> Vec<ToolDefinition> {
+          self.tools.values().map(|t| t.definition()).collect()
+      }
+  }
+
+  ▎ 为什么 call 返回 Pin<Box<dyn Future>>？
+  ▎ 因为我们用 dyn Tool 做 type erasure（存到 HashMap 里），而 async fn 在 trait
+  ▎ 里用 dyn 分发时必须 boxing future。这是目前稳定版 
+  ▎ Rust（1.85）的唯一写法（等 return_type_notation 
+  ▎ 稳定后可以简化）。如果你不介意加依赖，也可以用 async-trait 
+  ▎ crate，它会帮你自动 boxing。
+
+  ---
+  四、Proc Macro 怎么写——逐步拆解
+
+  现在进入正题。#[as_tool] 是一个 proc macro attribute。syn 把源代码解析成
+  AST，quote! 用它生成新代码。
+
+  4.1 宏的骨架
+
+  // oai-api-macros/src/lib.rs
+
+  use proc_macro::TokenStream;
+  use syn::{parse_macro_input, ItemFn};
+
+  #[proc_macro_attribute]
+  pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
+      // 1. 把用户的函数解析成 syn 的 AST
+      let func = parse_macro_input!(item as ItemFn);
+
+      // 2. 从 AST 里提取需要的信息
+      //    ...
+
+      // 3. 用 quote! 生成新代码
+      let expanded = quote::quote! {
+          // ...
+      };
+
+      TokenStream::from(expanded)
+  }
+
+  4.2 解析函数元信息（核心逻辑）
+
+  use proc_macro::TokenStream;
+  use quote::quote;
+  use syn::{
+      parse_macro_input, FnArg, ItemFn, Pat, PatType, Type, Attribute, Lit,
+  Meta,
+  };
+
+  #[proc_macro_attribute]
+  pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
+      let func = parse_macro_input!(item as ItemFn);
+
+      // ── ① 函数名 ──
+      let fn_name = &func.sig.ident;                 // "get_weather"
+      let fn_name_str = fn_name.to_string();
+
+      // ── ② 函数描述（从 /// doc comment 提取） ──
+      let fn_description = extract_doc_string(&func.attrs);
+
+      // ── ③ 是不是 async ──
+      let is_async = func.sig.asyncness.is_some();
+
+      // ── ④ 返回类型 ──
+      let return_type = match &func.sig.output {
+          syn::ReturnType::Default => quote! { () },
+          syn::ReturnType::Type(_, ty) => quote! { #ty },
+      };
+
+      // ── ⑤ 解析每个参数 ──
+      let mut param_defs = Vec::new();  // 定义用
+      let mut param_names = Vec::new(); // 调用用
+      let mut param_types = Vec::new(); // 调用用
+      let mut required_params = Vec::new();
+
+      for arg in &func.sig.inputs {
+          if let FnArg::Typed(pat_type) = arg {
+              let PatType { pat, ty, attrs, .. } = pat_type;
+
+              // 参数名
+              let param_name = if let Pat::Ident(pat_ident) = pat.as_ref() {
+                  pat_ident.ident.to_string()
+              } else {
+                  continue;
+              };
+
+              // 参数描述：从 #[arg(desc = "...")] 提取
+              let param_desc = extract_arg_desc(attrs)
+                  .unwrap_or_else(|| param_name.clone());
+
+              // 是否是 required（非 Option<T>）
+              let is_required = !is_option_type(ty.as_ref());
+
+              // JSON Schema type
+              let json_type = rust_type_to_json_type(ty.as_ref());
+
+              // 收集参数名和类型（稍后用于生成调用代码）
+              let param_ident = syn::Ident::new(&param_name,
+  proc_macro2::Span::call_site());
+              param_names.push(param_ident);
+              param_types.push(ty.as_ref().clone());
+
+              param_defs.push(quote! {
+                  PropertyDefinition {
+                      r#type: #json_type.to_string(),
+                      description: #param_desc.to_string(),
+                  }
+              });
+
+              if is_required {
+                  required_params.push(param_name);
+              }
+          }
+      }
+
+      // ── ⑥ 生成 struct 名和注册函数名 ──
+      // 约定：get_weather → GetWeatherTool 和 get_weather_tool()
+      let struct_name = to_pascal_case(&fn_name_str) + "Tool";
+      let struct_ident = syn::Ident::new(&struct_name,
+  proc_macro2::Span::call_site());
+      let reg_fn_name = syn::Ident::new(&format!("{}_tool", fn_name_str),
+  proc_macro2::Span::call_site());
+
+      // ── ⑦ 展开 ──
+      let expanded = quote! {
+          // 保留用户的原始函数不动
+          #func
+
+          // 自动生成的 wrapper struct
+          struct #struct_ident;
+
+          impl ::oai_api::Tool for #struct_ident {
+              fn definition(&self) -> ::oai_api::ToolDefinition {
+                  ::oai_api::ToolDefinition {
+                      r#type: "function".to_string(),
+                      function: ::oai_api::FunctionDefinition {
+                          name: #fn_name_str.to_string(),
+                          description: #fn_description.to_string(),
+                          parameters: ::oai_api::ParametersDefinition {
+                              r#type: "object".to_string(),
+                              properties: {
+                                  let mut m = std::collections::HashMap::new();
+                                  #(
+                                      m.insert(
+                                          stringify!(#param_names).to_string(),
+                                          #param_defs
+                                      );
+                                  )*
+                                  m
+                              },
+                              required: vec![#(#required_params.to_string()),*],
+                          },
+                      },
+                  }
+              }
+
+              fn call(
+                  &self,
+                  args: ::serde_json::Value,
+              ) -> std::pin::Pin<Box<dyn std::future::Future<Output =
+  Result<::serde_json::Value, ::oai_api::ToolError>> + Send + '_>> {
+                  Box::pin(async move {
+                      // 反序列化 LLM 传来的 JSON args
+                      #[derive(::serde::Deserialize)]
+                      struct __Args {
+                          #(
+                              #param_names: #param_types,
+                          )*
+                      }
+                      let __args: __Args = ::serde_json::from_value(args)
+                          .map_err(|e|
+  ::oai_api::ToolError::ArgsParseError(e.to_string()))?;
+
+                      // 调用原始函数
+                      let __result = #fn_name(
+                          #(__args.#param_names,)*
+                      ).await;
+
+                      // 序列化结果
+                      ::serde_json::to_value(__result)
+                          .map_err(|e|
+  ::oai_api::ToolError::ResultSerializeError(e.to_string()))
+                  })
+              }
+          }
+
+          // 便捷的注册函数（用户只需要调用这一行）
+          pub fn #reg_fn_name() -> std::sync::Arc<dyn ::oai_api::Tool> {
+              std::sync::Arc::new(#struct_ident)
+          }
+      };
+
+      TokenStream::from(expanded)
+  }
+
+  4.3 辅助函数
+
+  // ── 从 #[arg(desc = "...")] 中提取描述 ──
+  fn extract_arg_desc(attrs: &[Attribute]) -> Option<String> {
+      for attr in attrs {
+          if attr.path().is_ident("arg") {
+              // attr 形如 #[arg(desc = "something")]
+              if let Ok(Meta::NameValue(meta)) = attr.parse_args::<Meta>() {
+                  if meta.path.is_ident("desc") {
+                      if let syn::Expr::Lit(expr_lit) = meta.value {
+                          if let Lit::Str(lit_str) = expr_lit.lit {
+                              return Some(lit_str.value());
+                          }
+                      }
+                  }
+              }
+          }
+      }
+      None
+  }
+
+  // ── 从 #[doc = "..."] 中提取函数描述 ──
+  fn extract_doc_string(attrs: &[Attribute]) -> String {
+      attrs.iter()
+          .filter_map(|attr| {
+              if attr.path().is_ident("doc") {
+                  if let Ok(Meta::NameValue(meta)) = attr.parse_args::<Meta>() {
+                      // 等等，doc attribute 的 meta 结构不同...
+                      // 实际上 syn 的 Attribute 有一个特殊 API
+                  }
+              }
+              None // 占位，见下文正确做法
+          })
+          .collect::<Vec<_>>()
+          .join("\n")
+  }
+
+  等等，doc attribute 的正确提取方式：
+
+  /// hello 在 AST 里实际是 #[doc = "hello"]，但 syn 的 Attribute 不好直接用
+  parse_args 解析成 NameValue。正确做法：
+
+  fn extract_doc_string(attrs: &[Attribute]) -> String {
+      attrs.iter()
+          .filter_map(|attr| {
+              if attr.path().is_ident("doc") {
+                  // doc attribute 的格式： #[doc = "text"]
+                  // 用 syn 的 Meta::NameValue 来解析
+                  if let syn::Meta::NameValue(meta) = &attr.meta {
+                      if let syn::Expr::Lit(expr_lit) = &meta.value {
+                          if let syn::Lit::Str(lit_str) = &expr_lit.lit {
+                              return Some(lit_str.value());
+                          }
+                      }
+                  }
+              }
+              None
+          })
+          .collect::<Vec<_>>()
+          .join("\n")
+          .trim()
+          .to_string()
+  }
+
+  4.4 类型映射
+
+  /// 判断一个类型是不是 Option<T>
+  fn is_option_type(ty: &Type) -> bool {
+      if let Type::Path(type_path) = ty {
+          if let Some(segment) = type_path.path.segments.last() {
+              return segment.ident == "Option";
+          }
+      }
+      false
+  }
+
+  /// Rust 类型 → JSON Schema type 字符串
+  fn rust_type_to_json_type(ty: &Type) -> String {
+      match ty {
+          Type::Path(type_path) => {
+              let last = type_path.path.segments.last().unwrap();
+              match last.ident.to_string().as_str() {
+                  "String" | "str" | "char" => "string",
+                  "i8" | "i16" | "i32" | "i64" | "i128" | "isize" |
+                  "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => "integer",
+                  "f32" | "f64" => "number",
+                  "bool" => "boolean",
+                  // Option<T> → 提取内层类型
+                  "Option" => {
+                      if let syn::PathArguments::AngleBracketed(args) =
+                          &last.arguments
+                      {
+                          if let Some(syn::GenericArgument::Type(inner)) =
+                              args.args.first()
+                          {
+                              return rust_type_to_json_type(inner);
+                          }
+                      }
+                      "string" // fallback
+                  }
+                  _ => "string", // fallback
+              }
+          }
+          _ => "string",
+      }
+      .to_string()
+  }
+
+  /// snake_case → PascalCase
+  fn to_pascal_case(s: &str) -> String {
+      s.split('_')
+          .map(|w| {
+              let mut c = w.chars();
+              match c.next() {
+                  None => String::new(),
+                  Some(f) => f.to_uppercase().to_string() + c.as_str(),
+              }
+          })
+          .collect()
+  }
+
+  ---
+  五、展开结果——用户的 #[as_tool] 到底变成了什么
+
+  输入：
+
+  #[as_tool]
+  /// Get current weather for a location
+  async fn get_weather(
+      #[arg(desc = "City name, e.g. Tokyo")]
+      location: String,
+      #[arg(desc = "Temperature unit")]
+      unit: Option<String>,
+  ) -> String {
+      format!("Weather in {location}: sunny")
+  }
+
+  cargo expand 看到的输出：
+
+  // ── ① 用户的原始函数（完整保留） ──
+  /// Get current weather for a location
+  async fn get_weather(
+      #[arg(desc = "City name, e.g. Tokyo")]
+      location: String,
+      #[arg(desc = "Temperature unit")]
+      unit: Option<String>,
+  ) -> String {
+      format!("Weather in {location}: sunny")
+  }
+
+  // ── ② 生成的 struct ──
+  struct GetWeatherTool;
+
+  // ── ③ 生成的 Tool trait impl ──
+  impl oai_api::Tool for GetWeatherTool {
+      fn definition(&self) -> oai_api::ToolDefinition {
+          oai_api::ToolDefinition {
+              r#type: "function".to_string(),
+              function: oai_api::FunctionDefinition {
+                  name: "get_weather".to_string(),
+                  description: "Get current weather for a location".to_string(),
+                  parameters: oai_api::ParametersDefinition {
+                      r#type: "object".to_string(),
+                      properties: {
+                          let mut m = std::collections::HashMap::new();
+                          m.insert("location".to_string(),
+  oai_api::PropertyDefinition {
+                              r#type: "string".to_string(),
+                              description: "City name, e.g. Tokyo".to_string(),
+                          });
+                          m.insert("unit".to_string(),
+  oai_api::PropertyDefinition {
+                              r#type: "string".to_string(),
+                              description: "Temperature unit".to_string(),
+                          });
+                          m
+                      },
+                      required: vec!["location".to_string()],
+                  },
+              },
+          }
+      }
+
+      fn call(
+          &self,
+          args: serde_json::Value,
+      ) -> std::pin::Pin<Box<dyn std::future::Future<Output =
+  Result<serde_json::Value, oai_api::ToolError>> + Send + '_>> {
+          Box::pin(async move {
+              #[derive(serde::Deserialize)]
+              struct __Args {
+                  location: String,
+                  unit: Option<String>,
+              }
+              let __args: __Args = serde_json::from_value(args)
+                  .map_err(|e|
+  oai_api::ToolError::ArgsParseError(e.to_string()))?;
+
+              let __result = get_weather(__args.location, __args.unit).await;
+
+              serde_json::to_value(__result)
+                  .map_err(|e|
+  oai_api::ToolError::ResultSerializeError(e.to_string()))
+          })
+      }
+  }
+
+  // ── ④ 注册函数 ──
+  pub fn get_weather_tool() -> std::sync::Arc<dyn oai_api::Tool> {
+      std::sync::Arc::new(GetWeatherTool)
+  }
+
+  ---
+  六、用户怎么用（最终体验）
+
+  use oai_api::as_tool;
+  use oai_api::tool::{ToolRegistry, ToolDefinition};
+
+  // ── 用户侧：定义 tools ──
+
+  #[as_tool]
+  /// Search the web for given query
+  async fn web_search(
+      #[arg(desc = "The search query string")]
+      query: String,
+      #[arg(desc = "Maximum number of results to return")]
+      max_results: Option<u32>,
+  ) -> String {
+      // 实际搜索逻辑
+      format!("Results for '{query}': ...")
+  }
+
+  #[as_tool]
+  /// Get user information by ID
+  async fn get_user(
+      #[arg(desc = "User ID")]
+      user_id: u64,
+  ) -> String {
+      // 实际数据库查询
+      format!("User {user_id}: John Doe")
+  }
+
+  // ── 用户侧：注册到 registry ──
+
+  let mut registry = ToolRegistry::new();
+  registry.register(get_weather_tool());
+  registry.register(web_search_tool());
+  registry.register(get_user_tool());
+
+  // ── 运行时：LLM 返回 tool_call 后 ──
+
+  let server_tools_json = serde_json::to_value(registry.definitions()).unwrap();
+  // 把 server_tools_json 放进 Request 里发给 server
+
+  // LLM 回应: { "name": "get_weather", "args": {"location": "Tokyo"} }
+  let tool = registry.get("get_weather").unwrap();
+  let result = tool.call(serde_json::json!({"location":
+  "Tokyo"})).await.unwrap();
+  // result = "Weather in Tokyo: sunny"
+
+  ---
+  七、补充一些你可能想知道的细节
+
+  ┌────────────────────────────┬────────────────────────────────────────────┐
+  │            问题            │                    答案                    │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │ #[arg(desc = "...")]       │ fallback 到参数名本身                      │
+  │ 如果用户忘了写怎么办？     │                                            │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │ #[arg(desc = "...")]       │ 是的，proc macro                           │
+  │ 里面的 value               │ 阶段只能处理字面量，不能处理运行时变量     │
+  │ 必须是字符串字面量吗？     │                                            │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │                            │ 宏里判断                                   │
+  │ async fn vs 普通 fn？      │ func.sig.asyncness.is_some()，async 的用   │
+  │                            │ .await，sync 的直接调                      │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │ 返回 Result<T, E> 怎么办？ │ 更多一层 match，把 Err 转成                │
+  │                            │ ToolError::ExecutionError                  │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │ 自定义 struct              │ 需要该 struct 实现了 Deserialize，且 JSON  │
+  │ 参数怎么序列化？           │ Schema 生成需要 schemars 或手动递归        │
+  ├────────────────────────────┼────────────────────────────────────────────┤
+  │ 怎么调试 proc macro？      │ cargo expand 看展开结果，eprintln! 输出到  │
+  │                            │ stderr，或者用 cargo test                  │
+  └────────────────────────────┴────────────────────────────────────────────┘
+
+  ---
+  如果你想我开始帮你写代码实现（创建 oai-api-macros/ crate + 完整 proc macro +
+  改写 tool.rs），直接说一声。
+
+✻ Crunched for 3m 20s

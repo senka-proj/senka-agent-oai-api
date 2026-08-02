@@ -1,67 +1,89 @@
 //! chat_completions/tool.rs
-//! 
+//!
 
-use serde::{Deserialize, Serialize};
+use std::{clone, future::Future};
+use std::pin::Pin;
+use serde::{Serialize, Deserialize};
+use std::collections::HashMap;
 
 
-/// tools for llm to invoke
 #[derive(Serialize, Deserialize)]
-pub struct Tool {
+#[derive(Debug, Clone)]
+pub struct ToolDefinition {
+    
+    pub r#type: String,
 
-    /// tool name
-    /// - according to openai:
-    /// - must be a-z, A-Z, 0-9, underscores and dashes allowed
-    /// - max length is 64
+    pub function: FunctionDefinition,
+
+}
+
+
+#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct FunctionDefinition {
+
     pub name: String,
 
-    /// description of tool
     pub description: String,
 
-    /// params of tool
-    pub parameters: Vec<ToolParameter>,
-
-    /// tool to invoke
-
-}
-
-
-/// parameters of tool
-#[derive(Serialize, Deserialize)]
-pub struct ToolParameter {
-
-    /// param name
-    pub name: String,
-
-    /// param type
-    pub t: ToolParameterType,
-
-    /// param description
-    pub description: String,
+    pub parameters: ParametersDefinition,
 
 }
 
 
 #[derive(Serialize, Deserialize)]
-pub enum ToolParameterType {
+#[derive(Debug, Clone)]
+pub struct ParametersDefinition {
 
-    /// TODO: IDK how to define a *object*
-    #[serde(alias = "object")]
-    Object,
+    pub r#type: String,
 
-    #[serde(alias = "array")]
-    Array,
+    pub properties: HashMap<String, PropertyDefinition>,
 
-    #[serde(alias = "string")]
-    String,
-
-    #[serde(alias = "number")]
-    Number,
-
-    #[serde(alias = "boolean")]
-    Boolean,
-
-    #[serde(alias = "null")]
-    Null,
+    pub required: Vec<String>,
 
 }
 
+
+#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct PropertyDefinition {
+
+    pub r#type: String,
+
+    pub description: String,
+
+}
+
+
+pub trait Tool: Send + Sync {
+
+    fn definition(&self) -> ToolDefinition;
+
+    fn call(
+        &self,
+        args: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + '_>>;
+
+}
+
+
+#[derive(Debug)]
+pub enum ToolError {
+
+    ArgsParseError(String),
+
+    ExecutionError(String),
+
+    ResultSerializeError(String),
+
+}
+
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+
+impl std::error::Error for ToolError {}

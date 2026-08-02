@@ -10,3 +10,5 @@ serde_json = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 bon = "3.9"
+
+oai-api-macro = 

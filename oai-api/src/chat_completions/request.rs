@@ -42,64 +42,37 @@ pub struct Message {
 
 
 /// the sender role of certain message
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[derive(PartialEq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
 pub enum MessageRole {
 
-    #[serde(alias = "system")]
     System,
-    
-    #[serde(alias = "user")]
+
     User,
 
-    #[serde(alias = "assistant")]
     Assistant,
 
-    #[serde(alias = "tool")]
     Tool,
 
-}
-
-pub(crate) fn message_role_to_lowercase_str(role: &MessageRole) -> &'static str {
-    match *role {
-        MessageRole::System => "system",
-        MessageRole::Assistant => "assistant",
-        MessageRole::User => "user",
-        MessageRole::Tool => "tool", 
-    }
-}
-
-
-impl Serialize for MessageRole {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer
-    {
-        let lower_case_value = message_role_to_lowercase_str(self);
-        serializer.serialize_str(lower_case_value)
-    }
 }
 
 
 /// the thinking level of the *next response*
 #[derive(Serialize, Deserialize)]
 #[derive(PartialEq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
 pub enum ThinkingLevel {
 
     /// disable thinking
-    #[serde(alias = "disabled")] 
     Disabled,
 
-    #[serde(alias = "low")]
     Low,
 
-    #[serde(alias = "high")]
     High,
 
-    #[serde(alias = "xhigh")]
     XHigh,
     
-    #[serde(alias = "max")]
     Max
     
 }
