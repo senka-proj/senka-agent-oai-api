@@ -21,7 +21,7 @@ mod verify_resolve_test {
                     "content": "how's today's weather?"
                 }
             ],
-            "thinking_setting": "xhigh",
+            "thinking_level": "xhigh",
             "stream": false
         }
         "##;
