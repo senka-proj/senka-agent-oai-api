@@ -1,9 +1,9 @@
 //! lib.rs
 //! 
-//! implement marco `#[as_tool]` for tool calling simplification
-//! 
+//! implement macro `#[as_tool]` for tool calling simplification
+//!
 //! usage:
-//! ``rs
+//! ```ignore
 //! #[as_tool]
 //! /// tool descriptions here
 //! async fn tool_name(
@@ -12,43 +12,45 @@
 //!     #[arg(desc = "arg2 description")]
 //!     tool_arg2: String
 //! ) -> String {
-//!     /// insert your logics
-//! } 
+//!     // insert your logic
+//! }
 //! ```
-//! 
-//! then marco would generate full information about this tool `<tool_name>`
+//!
+//! then macro would generate full information about this tool `<tool_name>`
 //! 
 
 
 extern crate proc_macro;
 
 use proc_macro::TokenStream;
-use quote::{quote, format_ident};
+use quote::quote;
 use syn::{
-    Attribute, FnArg, ItemFn, Lit, LitStr, Meta, Pat, PatType, ReturnType, Type, parse_macro_input, punctuated::Punctuated, token::Comma
+    Attribute, Error, FnArg, ItemFn, Lit, Meta, Pat, PatType, Type, parse_macro_input,
+    spanned::Spanned,
 };
 
 
 #[proc_macro_attribute]
-/// marco: generate a *tool* from a *method*
-/// usage:
-/// ``rs
+/// Generate a `Tool` implementation from an async function.
+///
+/// Usage:
+/// ```ignore
 /// #[as_tool]
-/// /// tool descriptions here
+/// /// tool description
 /// async fn tool_name(
 ///     #[arg(desc = "arg1 description")]
 ///     tool_arg1: u32,
 ///     #[arg(desc = "arg2 description")]
 ///     tool_arg2: String
 /// ) -> String {
-///     /// insert your logics
-/// } 
+///     // insert your logic
+/// }
 /// ```
-/// ---
-/// note:
-/// `_attr` - the attributes of the *method*
-/// `item` - the presentation of the *method*; TokenStream is a low-level concept in complier-time for customized operation just like our `as_tool` macro
-/// return - at last we should put the addition content(the new structs, new methods and so on) back to the compling flow
+///
+/// Parameters:
+/// - `_attr`: the attributes passed to `#[as_tool(...)]` (currently unused)
+/// - `item`: the `TokenStream` of the annotated function
+/// - Returns the expanded `TokenStream` (original function + tool struct + impl + factory fn)
 pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // as we know `as_tool` is used for certain methods
@@ -57,10 +59,11 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // func without `as_tool` macro addressing -> AVOID RECURSSION; for including into `quote!{}`
     let mut pure_func = func.clone();
+    // remove the attributes in method *from macro as_tool*
     pure_func.attrs.retain( |attr| !attr.path().is_ident("as_tool") );
-
+    // remove the attributes in arguments *from macro as_tool*
     for arg in &mut pure_func.sig.inputs {
-        if let FnArg::Type(pat_type) = arg {
+        if let FnArg::Typed(pat_type) = arg {
             pat_type.attrs.retain( |attr| !attr.path().is_ident("arg") );
         }
     }
@@ -71,14 +74,21 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let fn_name_str = fn_name.to_string();
 
     // 2. extract method description -> tool desc
-    let fn_description = extract_doc_string(&func.attrs);
+    let fn_description = extract_doc_string(&func.attrs)
+        .unwrap_or_else(|| fn_name_str.clone()); // if None -> *fallback* to method name as desc
 
-    // 3. check if the method is async
-    let is_async = func.sig.asyncness.is_some();
+    // 3. require async — NOTE: *non-async functions can't be tools;* if you want to use sync method, please use *thread pool*
+    if func.sig.asyncness.is_none() {
+        let err = Error::new(
+            func.sig.span(),
+            "#[as_tool] requires an async function; consider use async method with thread poll calling inside",
+        );
+        // RAISE error in complie time
+        return err.to_compile_error().into();
+    }
 
     // 4. extract method return type -> tool return type
-    let return_type = match &func.sig.output {
-        // `quote!{}` marco would construct codes in the slash as TokenStream
+    let _return_type = match &func.sig.output {
         syn::ReturnType::Default => quote! { () },
         syn::ReturnType::Type(_, ty) => quote! { #ty },
     };
@@ -91,24 +101,30 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     for arg in &func.sig.inputs {
         if let FnArg::Typed(pat_type) = arg {
-            let PatType { pat, ty, attrs, colon_token } = pat_type;
+            let PatType { pat, ty, attrs, colon_token: _ } = pat_type;
 
+            // extract param name
             let param_name = if let Pat::Ident(pat_ident) = pat.as_ref() {
                 pat_ident.ident.to_string()
             } else {
                 continue;
             };
 
-            let param_desc = extract_arg_desc(attrs).unwrap_or_else( || param_name.clone() );
+            // extract param desc
+            let param_desc = extract_arg_desc(attrs).unwrap_or_else( || param_name.clone() ); // if None, FALLBACK to param name
 
+            // check if the param is required / isn't `Option<T>`
             let is_required = !is_option_type(ty.as_ref());
 
+            // get json type
             let json_type = rust_type_to_json_type(ty.as_ref());
 
+            // generate a *Ident* for the param
             let param_ident = syn::Ident::new(&param_name, proc_macro2::Span::call_site());
             param_names.push(param_ident);
             param_types.push(ty.as_ref().clone());
 
+            // add a definition of param type *in complie time*
             param_defs.push(quote! {
                 ::oai_api::tool::PropertyDefinition {
                     r#type: #json_type.to_string(),
@@ -116,6 +132,7 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             });
 
+            // remember required
             if is_required {
                 required_params.push(param_name);
             }
@@ -123,33 +140,55 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
 
+    // --- 
+    // next:
+    // define a new struct in complie time to impl `Tool` trait for tool-calling
+
+    // name; e.g. SearchTool
     let struct_name = to_pascal_case(&fn_name_str) + "Tool";
+
+    // ident; ATTENTION: name is not equal to ident
     let struct_ident = syn::Ident::new(&struct_name, proc_macro2::Span::call_site());
+
+    // add original method accessor in new struct
     let reg_fn_name = syn::Ident::new(&format!("{}_tool", fn_name_str), proc_macro2::Span::call_site());
 
+    // pre-build the __Args struct definition to avoid derive issues inside async move
+    let args_struct_def = quote! {
+        #[derive(serde::Deserialize)]
+        struct __Args {
+            #(
+                #param_names: #param_types,
+            )*
+        }
+    };
+
     let expanded_code = quote! {
+
         #pure_func
 
         struct #struct_ident;
 
-        impl ::oai_api::tool::ToolDefinition for #struct_ident {
+        impl ::oai_api::tool::Tool for #struct_ident {
             fn definition(&self) -> ::oai_api::tool::ToolDefinition {
-                r#type: "function".to_string(),
-                function: ::oai_api::tool::FunctionDefinition {
-                    name: #fn_name_str.to_string(),
-                    description: #fn_description.to_string(),
-                    parameters: ::oai_api::tool::ParametersDefinition {
-                        r#type: "object".to_string(),
-                        properties: {
-                            let mut m = std::collections::HashMap::new();
-                            #(
-                                m.insert(
-                                    stringify!(#param_names).to_string(),
-                                    #param_defs
-                                );
-                            )*m
-                        },
-                        required: vec![#(#required_params.to_string()), *]
+                ::oai_api::tool::ToolDefinition {
+                    r#type: "function".to_string(),
+                    function: ::oai_api::tool::FunctionDefinition {
+                        name: #fn_name_str.to_string(),
+                        description: #fn_description.to_string(),
+                        parameters: ::oai_api::tool::ParametersDefinition {
+                            r#type: "object".to_string(),
+                            properties: {
+                                let mut m = std::collections::HashMap::new();
+                                #(
+                                    m.insert(
+                                        stringify!(#param_names).to_string(),
+                                        #param_defs
+                                    );
+                                )*m
+                            },
+                            required: vec![#(#required_params.to_string()), *]
+                        }
                     }
                 }
             }
@@ -159,29 +198,23 @@ pub fn as_tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 args: ::serde_json::Value,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<::serde_json::Value, ::oai_api::tool::ToolError>> + Send + '_>> {
                 Box::pin( async move {
-                    #[derive(::serde::Deserialize)]
-                    struct __Args {
-                        #(
-                            #param_names: #param_types
-                        )*
-                    }
-                    
+                    #args_struct_def
+
                     let __args: __Args = ::serde_json::from_value(args)
-                        .map_err( |e| ::oai_api::ToolError::ArgsParseError(e.to_string()))?;
+                        .map_err( |e| ::oai_api::tool::ToolError::ArgsParseError(e.to_string()))?;
 
                     let __result = #fn_name(
                         #(__args.#param_names,)*
                     ).await;
 
                     ::serde_json::to_value(__result)
-                        .map_err( |e| ::oai_apiL::ToolError::ResultSerializeError(e.to_string()))
+                        .map_err( |e| ::oai_api::tool::ToolError::ResultSerializeError(e.to_string()))
                 } )
             }
+        }
 
-            pub fn #reg_fn_name() -> std::sync::Arc<dyn ::oai_api::Tool> {
-                std::sync::Arc::new(#struct_ident)
-            }
-
+        pub fn #reg_fn_name() -> std::sync::Arc<dyn ::oai_api::tool::Tool> {
+            std::sync::Arc::new(#struct_ident)
         }
     };
 
@@ -230,18 +263,24 @@ fn extract_arg_desc(attrs: &[Attribute]) -> Option<String> {
 /// helper: extract description from docstring
 /// attrs - see docs; see fn above
 fn extract_doc_string(attrs: &[Attribute]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new(); // to support multi-line docstring
     for attr in attrs {
         if attr.path().is_ident("doc") {
-            if let Ok(Meta::NameValue(meta)) = attr.parse_args::<Meta>() {
-                if let syn::Expr::Lit(expr_lit) = meta.value {
-                    if let Lit::Str(lit_str) = expr_lit.lit {
-                        return Some(lit_str.value())
+            // #[doc = "text"] → use attr.meta which includes the path
+            if let Meta::NameValue(meta) = &attr.meta {
+                if let syn::Expr::Lit(expr_lit) = &meta.value {
+                    if let Lit::Str(lit_str) = &expr_lit.lit {
+                        lines.push(lit_str.value().trim().to_string());
                     }
                 }
             }
         }
     }
-    None
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
 }
 
 
@@ -271,11 +310,9 @@ fn rust_type_to_json_type(ty: &Type) -> String {
             match last.ident.to_string().as_str() {
                 // 1. string
                 "String" | "str" | "char" => "string",
-                // 2. integer
-                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => "integer",
-                // 3. number
-                "f32" | "f64" => "number",
-                // 4. boolean
+                // 2. number
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" => "number",
+                // 3. boolean
                 "bool" => "boolean",
                 "Option" => {
                     if let syn::PathArguments::AngleBracketed(args) = &last.arguments {

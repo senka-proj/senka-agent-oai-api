@@ -725,10 +725,20 @@ name = "oai-api"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "oai-api-macros",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "oai-api-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
