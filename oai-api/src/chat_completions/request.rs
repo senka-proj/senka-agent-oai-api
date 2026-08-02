@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::tool::{ToolDefinition, ToolCall};
+
 /// request to the server
 #[derive(Serialize, Deserialize)]
 #[derive(PartialEq, Debug)]
@@ -19,6 +21,9 @@ pub struct Request {
 
     /// streamed response
     pub stream: bool,
+
+    /// tools
+    pub tools: Vec<ToolDefinition>,
     
 }
 
@@ -26,6 +31,7 @@ pub struct Request {
 /// a single message
 #[derive(Serialize, Deserialize)]
 #[derive(PartialEq, Debug, Clone)]
+#[derive(bon::Builder)]
 pub struct Message {
 
     /// role
@@ -35,8 +41,16 @@ pub struct Message {
     pub content: String,
 
     /// reasoning content of message ( CoT )
-    /// OPTIONAL
+    #[serde(skip_serializing_if = "Option::is_none")] 
     pub reasoning_content: Option<String>,
+
+    /// tool calls
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+
+    /// tool call id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 
 }
 

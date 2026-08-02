@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 // use std::{error::Error, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::Duration};
 use std::{time::Duration};
+use std::sync::Arc;
 
 ///! chat_completions/client.rs
 
@@ -8,6 +10,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName};
 use bon::Builder;
 
 use crate::chat_completions::{request::{Message, Request, ThinkingLevel}, response::Response};
+use crate::tool::{Tool};
 
 
 /// builder for chat completions client
@@ -47,6 +50,9 @@ fn parse_to_body_str(content: &InferenceContent) -> String {
         messages: content.messages.clone(),
         thinking_level: content.thinking_level,
         stream: content.stream,        
+        tools: content.tools.iter().map( |x| {
+            x.1.definition()
+        } ).collect()
     };
         
     serde_json::to_string(&request).unwrap()
@@ -79,9 +85,6 @@ impl ChatCompletionsClient {
         let status = resp.status();
         let text = resp.text().await.unwrap();
     
-        println!("resp status: {}", status);
-        println!("resp text: {}", text);
-
         serde_json::from_str(&text).unwrap()
     }
 
@@ -101,20 +104,10 @@ pub struct InferenceContent {
     thinking_level: ThinkingLevel,
 
     #[builder(default = false)]
-    stream: bool
+    stream: bool,
 
-}
-
-
-impl InferenceContent {
-
-    pub fn get_messages(&self) -> &Vec<Message> {
-        &self.messages
-    }
-
-    pub fn add_message(&mut self, new: Message) {
-        self.messages.push(new);
-    }
+    #[builder(default = HashMap::new())]
+    tools: HashMap<String, Arc<dyn Tool>>,
 
 }
 
