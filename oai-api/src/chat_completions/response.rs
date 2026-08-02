@@ -8,6 +8,12 @@ use super::request::Message;
 /// basic response from the server
 pub struct BaseResponse {
 
+    /// response id
+    id: String,
+
+    /// response type
+    object: String,
+
     /// the creating time of the response
     /// in unix timestamp
     pub created: u64,
@@ -42,6 +48,12 @@ pub struct Response {
 
     pub usage: ResponseUsage,
 
+}
+
+impl Response {
+    pub fn get_message(&self) -> &Message {
+        &self.base.choices[0].message 
+    }
 }
 
 /// custom deserialization: deserialize via `RawResponse` then convert via `From`.

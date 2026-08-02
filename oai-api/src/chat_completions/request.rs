@@ -1,7 +1,7 @@
 //! chat_completions/request.rs
 //! 
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 /// request to the server
 #[derive(Serialize, Deserialize)]
@@ -14,17 +14,18 @@ pub struct Request {
     /// messages
     pub messages: Vec<Message>,
 
-    /// thinking settings
-    pub thinking_setting: ReasoningSetting,
+    /// thinking level
+    pub thinking_level: ThinkingLevel,
 
     /// streamed response
-    pub stream: bool
-
+    pub stream: bool,
+    
 }
+
 
 /// a single message
 #[derive(Serialize, Deserialize)]
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone)]
 pub struct Message {
 
     /// role
@@ -39,9 +40,10 @@ pub struct Message {
 
 }
 
+
 /// the sender role of certain message
-#[derive(Serialize, Deserialize)]
-#[derive(PartialEq, Debug)]
+#[derive(Deserialize)]
+#[derive(PartialEq, Debug, Clone, Copy)]
 pub enum MessageRole {
 
     #[serde(alias = "system")]
@@ -58,10 +60,31 @@ pub enum MessageRole {
 
 }
 
-/// the reasoning setting of the *next response*
+pub(crate) fn message_role_to_lowercase_str(role: &MessageRole) -> &'static str {
+    match *role {
+        MessageRole::System => "system",
+        MessageRole::Assistant => "assistant",
+        MessageRole::User => "user",
+        MessageRole::Tool => "tool", 
+    }
+}
+
+
+impl Serialize for MessageRole {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer
+    {
+        let lower_case_value = message_role_to_lowercase_str(self);
+        serializer.serialize_str(lower_case_value)
+    }
+}
+
+
+/// the thinking level of the *next response*
 #[derive(Serialize, Deserialize)]
-#[derive(PartialEq, Debug)]
-pub enum ReasoningSetting {
+#[derive(PartialEq, Debug, Clone, Copy)]
+pub enum ThinkingLevel {
 
     /// disable thinking
     #[serde(alias = "disabled")] 

@@ -37,7 +37,7 @@ mod verify_resolve_test {
                 reasoning_content: None,
             }
         );
-        assert_eq!(request1.thinking_setting, request::ReasoningSetting::XHigh);
+        assert_eq!(request1.thinking_level, request::ThinkingLevel::XHigh);
         assert_eq!(request1.stream, false);
 
 
